@@ -1,0 +1,5 @@
+# Wi-Fi password and personal settings
+config.h
+__pycache__/
+build/
+.DS_Store
