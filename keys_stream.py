@@ -1,50 +1,109 @@
 #!/usr/bin/env python3
 """Turns a live webcam into small JPEGs the ESP32 clock can draw.
 
-  python keys_stream.py                     Viva The Keys underwater cam
-  python keys_stream.py URL                 any YouTube live, .m3u8 or RTSP address
+  python keys_stream.py                     the cams listed in cams.txt
+  python keys_stream.py URL                 the same, with this one added at the front
   python keys_stream.py --test              moving test pattern, no internet needed
 
 Needs ffmpeg on the PATH and, for YouTube, yt-dlp plus Deno:
   pip install -U "yt-dlp[default]"          https://deno.com
 """
-import argparse, collections, re, shutil, socket, subprocess, sys, threading, time
+import argparse, collections, os, re, shutil, socket, subprocess, sys, threading, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-CAM = "https://www.youtube.com/watch?v=qi0mY6zVQnY"         # Live Cam in The Lower Keys
-CAM_BACKUP = "https://www.youtube.com/@VivaTheKeys/live"    # if it restarts under a new ID
+CAM_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "cams.txt")
+MAX_CAMS = 6                  # must match the sketch
+LINK_LIFE = 3600              # YouTube's direct links last a few hours; reuse them for one
 
 W, H = 480, 320
 MAX_JPEG = 40 * 1024          # must match FRAME_MAX in the sketch
 STALL_SECONDS = 30
 BUFFER_SECONDS = 10           # live video arrives in clumps; hold this much and play it out evenly
 
-cond = threading.Condition()
+cond = threading.Condition()   # guards everything below
 waiting = collections.deque()  # frames received but not yet shown
 latest, seq, latest_at = b"", 0, 0.0
+cams = []                      # (name, [link, backup link])
+current = 0                    # which cam is playing
+switches = 0                   # goes up every time the cam changes
+child = None                   # the yt-dlp or ffmpeg now running
+links = {}                     # link -> (direct address, when we got it)
 
 
-def resolve(url):
-    """YouTube page -> direct video address (these expire, so redo it every restart)."""
+class Switched(Exception):
+    """The clock picked another cam, so drop what we were doing."""
+
+
+def load_cams(extra=None):
+    found = [("Custom cam", [extra])] if extra else []
+    try:
+        with open(CAM_FILE, encoding="utf-8") as f:
+            for line in f:
+                parts = [p.strip() for p in line.split("|")]
+                if line.strip() and not line.startswith("#") and len(parts) > 1 and parts[1]:
+                    if parts[1] != extra:
+                        found.append((parts[0][:23], [p for p in parts[1:] if p]))
+                    else:
+                        found[0] = (parts[0][:23], found[0][1])
+    except OSError as e:
+        print("Could not read cams.txt:", e)
+    return found[:MAX_CAMS]
+
+
+def select(n):
+    global current, switches, latest
+    with cond:
+        if n == current or not 0 <= n < len(cams):
+            return
+        current, switches, latest = n, switches + 1, b""
+        waiting.clear()
+        if child and child.poll() is None:
+            child.kill()
+        cond.notify_all()
+    print("Switching to", cams[n][0])
+
+
+def launch(command, mine, **options):
+    """Runs a program that select() can stop."""
+    global child
+    with cond:
+        if switches != mine:
+            raise Switched
+        child = subprocess.Popen(command, stdout=subprocess.PIPE, **options)
+        return child
+
+
+def resolve(url, mine):
+    """YouTube page -> direct video address."""
     if not re.search(r"youtube\.com|youtu\.be", url):
         return url
-    r = subprocess.run([sys.executable, "-m", "yt_dlp", "--no-playlist", "-g",
-                        "-f", "b[height<=480]/bv*[height<=480]/b", url],
-                       capture_output=True, text=True, timeout=120)
-    lines = r.stdout.split()
-    if not lines:
-        raise RuntimeError("yt-dlp failed: " + (r.stderr.strip().splitlines() or ["no output"])[-1])
-    return lines[0]
-
-
-def find_stream(a):
-    if a.url:
-        return resolve(a.url)
+    address, when = links.get(url, ("", 0))
+    if address and time.time() - when < LINK_LIFE:
+        return address
+    p = launch([sys.executable, "-m", "yt_dlp", "--no-playlist", "-g",
+                "-f", "b[height<=480]/bv*[height<=480]/b", url], mine, stderr=subprocess.PIPE, text=True)
     try:
-        return resolve(CAM)
-    except Exception as e:
-        print(e, "- trying the channel's live page")
-        return resolve(CAM_BACKUP)
+        out, err = p.communicate(timeout=120)
+    except subprocess.TimeoutExpired:
+        p.kill()
+        p.communicate()
+        raise RuntimeError("yt-dlp took too long")
+    if switches != mine:
+        raise Switched
+    if not out.split():
+        raise RuntimeError("yt-dlp failed: " + (err.strip().splitlines() or ["no output"])[-1])
+    links[url] = (out.split()[0], time.time())
+    return links[url][0]
+
+
+def find_stream(cam, mine):
+    for i, url in enumerate(cam[1]):
+        try:
+            return resolve(url, mine)
+        except RuntimeError as e:
+            if i == len(cam[1]) - 1:
+                raise
+            print(e, "- trying the backup link")
 
 
 def ffmpeg_command(src, a):
@@ -61,9 +120,9 @@ def ffmpeg_command(src, a):
             "-c:v", "mjpeg", "-pix_fmt", "yuvj420p", "-q:v", str(a.quality), "-f", "mjpeg", "-"]
 
 
-def capture_once(a):
-    src = None if a.test else find_stream(a)
-    proc = subprocess.Popen(ffmpeg_command(src, a), stdout=subprocess.PIPE)
+def capture_once(a, cam, mine):
+    src = None if a.test else find_stream(cam, mine)
+    proc = launch(ffmpeg_command(src, a), mine)
     alive = [time.time()]
 
     def watchdog():
@@ -88,10 +147,13 @@ def capture_once(a):
                 if len(jpg) > MAX_JPEG:
                     print(f"Skipped a {len(jpg) // 1024} KB frame; raise --quality to shrink frames")
                     continue
-                while len(waiting) > 3 * BUFFER_SECONDS * a.fps:   # full: make ffmpeg wait
+                while len(waiting) > 3 * BUFFER_SECONDS * a.fps and switches == mine:   # full: make ffmpeg wait
                     time.sleep(0.05)
                     alive[0] = time.time()
-                waiting.append(jpg)
+                with cond:
+                    if switches != mine:
+                        raise Switched
+                    waiting.append(jpg)
                 if not started:
                     started = True
                     print(f"Video running, {len(jpg) / 1024:.0f} KB per frame")
@@ -106,32 +168,48 @@ def play_evenly(a):
     while True:
         filling = time.time()                     # let it part-fill before (re)starting
         while len(waiting) < BUFFER_SECONDS * a.fps * 0.6:
-            if waiting and time.time() - filling > 2 * BUFFER_SECONDS:
+            if not waiting:
+                filling = time.time()
+            elif time.time() - filling > BUFFER_SECONDS:
                 break
             time.sleep(0.05)
         due = time.monotonic()
-        while waiting:
+        while True:
             with cond:
+                if not waiting:
+                    break
                 latest, seq, latest_at = waiting.popleft(), seq + 1, time.time()
                 cond.notify_all()
             level = len(waiting) / (BUFFER_SECONDS * a.fps)          # 1.0 = on target
             due += 1 / (a.fps * min(1.08, max(0.92, 1 + (level - 1) * 0.1)))
             time.sleep(max(0, due - time.monotonic()))
-        print("Buffer ran dry, refilling")
+        if latest:
+            print("Buffer ran dry, refilling")
 
 
 def capture_forever(a):
     wait = 2
     while True:
+        with cond:
+            mine, cam = switches, cams[current]
         began = time.time()
         try:
-            capture_once(a)
+            capture_once(a, cam, mine)
             print("Stream ended")
+        except Switched:
+            pass
         except Exception as e:
             print(e)
+        if switches != mine:
+            wait = 2
+            continue
+        if time.time() - began < 60:
+            for url in cam[1]:                    # the saved link may have gone stale
+                links.pop(url, None)
         wait = 2 if time.time() - began > 60 else min(wait * 2, 120)
         print(f"Reconnecting in {wait}s")
-        time.sleep(wait)
+        with cond:
+            cond.wait_for(lambda: switches != mine, timeout=wait)
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -146,12 +224,19 @@ class Handler(BaseHTTPRequestHandler):
                     b"i.onload=()=>i.src='/frame.jpg?'+Date.now();i.onerror=()=>setTimeout(i.onload,1000);"
                     b"i.onload()</script>")
             return self.reply(200, "text/html", body)
-        if self.path.split("?")[0] != "/frame.jpg":
+        path, _, query = self.path.partition("?")
+        if path == "/cams":
+            names = "\n".join(name for name, _ in cams)
+            return self.reply(200, "text/plain; charset=utf-8", names.encode())
+        if path != "/frame.jpg":
             return self.reply(404, "text/plain", b"not found")
+        wanted = re.match(r"cam=(\d+)$", query)
+        if wanted:
+            select(int(wanted.group(1)))
         # Wait for a frame this connection hasn't had yet. The clock asks when it
         # is ready, so a slow display drops frames instead of falling behind.
         with cond:
-            cond.wait_for(lambda: seq != getattr(self, "sent", 0), timeout=3)
+            cond.wait_for(lambda: latest and seq != getattr(self, "sent", 0), timeout=3)
             jpg, n, age = latest, seq, time.time() - latest_at
         if not jpg or age > 10:
             return self.reply(503, "text/plain", b"no video")
@@ -182,8 +267,9 @@ def my_ip():
 
 
 def main():
+    global cams
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("url", nargs="?", help="webcam address")
+    p.add_argument("url", nargs="?", help="an extra cam to put first")
     p.add_argument("--test", action="store_true", help="moving test pattern")
     p.add_argument("--fps", type=int, default=20)
     p.add_argument("--quality", type=int, default=7, help="2 = best, 31 = smallest")
@@ -191,6 +277,8 @@ def main():
     a = p.parse_args()
     if not shutil.which("ffmpeg"):
         sys.exit("ffmpeg not found. Install it and make sure it is on the PATH.")
+    cams = load_cams(a.url) or [("Test", [])]
+    print("Cams:", ", ".join(name for name, _ in cams))
     print(f'FRAME_URL for config.h:  "http://{my_ip()}:{a.port}/frame.jpg"')
     print(f"Preview in a browser:    http://localhost:{a.port}/")
     threading.Thread(target=capture_forever, args=(a,), daemon=True).start()

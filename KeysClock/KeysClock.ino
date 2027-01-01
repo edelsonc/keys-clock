@@ -22,7 +22,7 @@
 #include "scene.h"
 #include "controls.h"
 
-// Tap: switch between the live cam and the sky.  Hold: night mode.
+// Tap: next view (each cam in the relay's cams.txt, then the sky).  Hold: night mode.
 // Optional settings. To change one, add its #define line to config.h.
 #ifndef NIGHT_MODE_BRIGHT
 #define NIGHT_MODE_BRIGHT 15               // backlight in night mode, 1-255
@@ -86,11 +86,14 @@ LGFX lcd;
 JPEGDEC *jpeg;
 
 // ───────────── Shared between cores ─────────────
-struct Frame { uint8_t *data; int len; };
+struct Frame { uint8_t *data; int len; int cam; };
+const int MAX_CAMS = 6;
+struct CamList { int count; char name[MAX_CAMS][24]; };
 const int FRAME_MAX = 40 * 1024;           // biggest JPEG accepted
 const uint32_t VIDEO_TIMEOUT_MS = 15000;   // then show the painted sky instead
 
-QueueHandle_t emptyFrames, readyFrames, weatherBox, touchEvents;
+QueueHandle_t emptyFrames, readyFrames, weatherBox, camBox, touchEvents;
+volatile int wantCam = 0;                  // which cam to ask the relay for
 volatile bool wantVideo = false;           // the network task rests when the cam isn't on screen
 volatile int weatherError = 0;             // shown on screen if the weather can't load
 Weather weather = {};                      // core 1's copy
@@ -103,7 +106,8 @@ bool fetchFrame(HTTPClient &http, WiFiClient &client, Frame &f) {
   http.setReuse(true);                     // one connection for every frame
   http.setConnectTimeout(3000);
   http.setTimeout(5000);
-  if (!http.begin(client, FRAME_URL)) return false;
+  f.cam = wantCam;
+  if (!http.begin(client, String(FRAME_URL) + "?cam=" + String(f.cam))) return false;
   int code = http.GET();
   if (code > 0) lastReply = millis();
   int len = http.getSize();
@@ -129,6 +133,35 @@ bool fetchFrame(HTTPClient &http, WiFiClient &client, Frame &f) {
   http.end();
   if (!ok) client.stop();
   return ok;
+}
+
+// Asks the relay which cams it has, one name per line
+bool fetchCams(HTTPClient &http, WiFiClient &client) {
+  String url = FRAME_URL;
+  url.replace("/frame.jpg", "/cams");
+  http.setReuse(true);
+  http.setConnectTimeout(3000);
+  http.setTimeout(5000);
+  if (!http.begin(client, url)) return false;
+  int code = http.GET();
+  CamList list = {};
+  if (code == 200) {
+    String text = http.getString();
+    int pos = 0;
+    for (const char *p = text.c_str(); *p && list.count < MAX_CAMS; p++) {
+      if (*p != '\n') {
+        if (pos < 23) list.name[list.count][pos++] = *p;
+      }
+      if (*p == '\n' || !p[1]) {
+        if (pos) list.count++;
+        pos = 0;
+      }
+    }
+  }
+  http.end();
+  if (!list.count) { client.stop(); return false; }
+  xQueueOverwrite(camBox, &list);
+  return true;
 }
 
 bool fetchWeather(Weather &w, bool secure) {
@@ -174,7 +207,7 @@ bool fetchWeather(Weather &w, bool secure) {
 void networkTask(void *) {
   WiFiClient client;
   HTTPClient *http = new HTTPClient();
-  uint32_t weatherAt = millis(), rejoinAt = millis(), probeAt = millis(), videoAt = millis();
+  uint32_t weatherAt = millis(), rejoinAt = millis(), probeAt = millis(), videoAt = millis(), camsAt = millis();
   for (;;) {
     netBeat = millis();
 
@@ -213,6 +246,8 @@ void networkTask(void *) {
       vTaskDelay(pdMS_TO_TICKS(100));
       continue;
     }
+    if ((int32_t)(millis() - camsAt) >= 0) camsAt = millis() + (fetchCams(*http, client) ? 600000 : 30000);
+
     Frame f;
     if (xQueueReceive(emptyFrames, &f, pdMS_TO_TICKS(500)) != pdTRUE) continue;
     if (fetchFrame(*http, client, f)) {
@@ -271,7 +306,10 @@ void correctColors(uint16_t *px, int n) {
 }
 
 Preferences prefs;
-bool showCam = true, nightMode = false;    // remembered through power cuts
+const int SKY = -1;
+int view = 0;                              // a cam number, or SKY. Remembered through power cuts
+bool nightMode = false;                    // so is this
+CamList cams = {1, {"cam"}};               // until the relay tells us more
 int clockMinute = -1;                      // minutes since midnight, -1 until the clock is set
 char timeText[8] = "--:--", dateText[24] = "Setting clock";
 
@@ -301,7 +339,10 @@ void drawStill(const char *note) {
   bool sky = rgb && now > 1700000000;      // the sky needs the real time
   if (sky) {
     updateScene(now, atof(LATITUDE), atof(LONGITUDE), weather, USE_24_HOUR);
-    if (note) strlcpy(scene.sunText, note, sizeof scene.sunText);
+    if (note) {
+      strlcpy(scene.sunText, note, sizeof scene.sunText);
+      scene.moonText[0] = 0;
+    }
   }
   char info[64];
   if (weather.valid) snprintf(info, sizeof info, "%s    %d%c  %s", dateText, weather.temp, DEGREE, weather.desc);
@@ -324,14 +365,15 @@ void drawStill(const char *note) {
 }
 
 void applyMode() {
-  wantVideo = showCam && !nightMode;
+  if (view != SKY) wantCam = view;
+  wantVideo = view != SKY && !nightMode;
   int hour = clockMinute / 60;
   bool late = clockMinute >= 0 && (hour >= NIGHT_START || hour < NIGHT_END);
   lcd.setBrightness(nightMode ? NIGHT_MODE_BRIGHT : late ? BRIGHT_NIGHT : BRIGHT_DAY);
 }
 
 void saveMode() {
-  prefs.putBool("cam", showCam);
+  prefs.putInt("view", view);
   prefs.putBool("night", nightMode);
 }
 
@@ -341,8 +383,8 @@ bool handleTouch() {
   if (xQueueReceive(touchEvents, &g, 0) != pdTRUE) return false;
   if (nightMode) nightMode = false;
   else if (g == HOLD) nightMode = true;
-  else showCam = !showCam;
-  Serial.printf("touch: %s, now showing %s\n", g == HOLD ? "hold" : "tap", nightMode ? "night" : showCam ? "cam" : "sky");
+  else view = view + 1 < cams.count ? view + 1 : SKY;
+  Serial.printf("touch: %s, now showing %s\n", g == HOLD ? "hold" : "tap", nightMode ? "night" : view == SKY ? "sky" : view < cams.count ? cams.name[view] : "cam");
   applyMode();
   saveMode();
   return true;
@@ -418,6 +460,7 @@ void setup() {
   emptyFrames = xQueueCreate(2, sizeof(Frame));
   readyFrames = xQueueCreate(2, sizeof(Frame));
   weatherBox  = xQueueCreate(1, sizeof(Weather));
+  camBox      = xQueueCreate(1, sizeof(CamList));
   touchEvents = xQueueCreate(4, sizeof(Gesture));
   bool memoryOk = true;
   for (int i = 0; i < 2; i++) {
@@ -436,7 +479,7 @@ void setup() {
   jpeg = new (mem) JPEGDEC();
 
   prefs.begin("keysclock");
-  showCam = prefs.getBool("cam", true);
+  view = constrain((int)prefs.getInt("view", 0), SKY, MAX_CAMS - 1);
   nightMode = prefs.getBool("night", false);
   applyMode();
   buildColors();
@@ -463,7 +506,14 @@ void loop() {
   static uint32_t connectStart = 0;
 
   bool changed = updateOverlay();
-  if (handleTouch()) {
+  bool switched = handleTouch();
+  if (xQueueReceive(camBox, &cams, 0) == pdTRUE && view >= cams.count) {   // that cam was removed
+    view = 0;
+    applyMode();
+    saveMode();
+    switched = true;
+  }
+  if (switched) {
     changed = true;
     live = false;
     connecting = wantVideo;
@@ -473,7 +523,7 @@ void loop() {
 
   Frame f;
   if (xQueueReceive(readyFrames, &f, pdMS_TO_TICKS(100)) == pdTRUE) {
-    if (!wantVideo) {
+    if (!wantVideo || f.cam != view) {
       // left over from before the switch, so skip it
     } else if (showFrame(f)) {
       live = true;
@@ -490,11 +540,15 @@ void loop() {
     live = false;
     changed = true;
   }
-  if (connecting && millis() - connectStart > 20000) {   // no answer: go back to a plain sky
+  if (connecting && millis() - connectStart > 60000) {   // no answer: go back to a plain sky
     connecting = false;
     changed = true;
   }
-  if (!live && changed) drawStill(connecting ? "Connecting to cam" : nullptr);
+  if (!live && changed) {
+    char note[48];
+    snprintf(note, sizeof note, "Connecting to %s", view >= 0 && view < cams.count ? cams.name[view] : "cam");
+    drawStill(connecting ? note : nullptr);
+  }
 
   if (millis() - statsAt >= 10000) {
     Serial.printf("%.1f fps, wifi %d dBm, ip %s, free heap %u\n", frames * 1000.0 / (millis() - statsAt),

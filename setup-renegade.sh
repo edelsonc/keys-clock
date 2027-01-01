@@ -1,22 +1,11 @@
 #!/usr/bin/env bash
 # Installs the Keys cam relay on a Renegade (or any 64-bit Debian/Ubuntu/Armbian
 # machine) so it starts at boot. Run from this folder:
-#   bash setup-renegade.sh           Viva The Keys fish cam
-#   bash setup-renegade.sh coral     Coral City Camera, Miami
-#   bash setup-renegade.sh URL       any other YouTube live link
-# Run it again any time to switch cams. To update later:  bash update-renegade.sh
+#   bash setup-renegade.sh
+# The cams are listed in cams.txt. To update later:  bash update-renegade.sh
 # Undo:  sudo systemctl disable --now keys-stream; sudo rm /etc/systemd/system/keys-stream.service; rm -rf ~/keys-stream
 set -euo pipefail
 cd "$(dirname "$0")"
-
-CAM="${1:-}"
-[ "$CAM" != coral ] || CAM="https://www.youtube.com/watch?v=7i8ARjIeM2k"
-case "$CAM" in
-  ""|http://*|https://*|rtsp://*) ;;
-  *) echo "Unknown cam: $CAM (use nothing, coral, or a full link)"; exit 1 ;;
-esac
-CAM_ARG=""
-[ -z "$CAM" ] || CAM_ARG=" \"${CAM//%/%%}\""     # systemd treats % specially
 
 [ "$(id -u)" -ne 0 ] || { echo "Run this as your normal user, not root (it asks for sudo when needed)."; exit 1; }
 case "$(dpkg --print-architecture)" in
@@ -52,7 +41,7 @@ User=$(id -un)
 WorkingDirectory=$DIR
 Environment=PATH=$DIR/venv/bin:/usr/local/bin:/usr/bin:/bin
 ExecStartPre=-/bin/sh $DIR/update.sh
-ExecStart=$DIR/venv/bin/python -u $REPO/keys_stream.py$CAM_ARG
+ExecStart=$DIR/venv/bin/python -u $REPO/keys_stream.py
 TimeoutStartSec=600
 Restart=always
 RestartSec=10

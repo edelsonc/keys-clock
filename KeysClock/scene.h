@@ -76,7 +76,7 @@ struct Scene {
   float top[3], hor[3];
   float cloud, gloom, stars;
   bool  rain, snow;
-  char  sunText[24], moonText[48];
+  char  sunText[48], moonText[48];
 };
 static Scene scene;
 static const int HORIZON = 206;
@@ -278,7 +278,7 @@ static void sceneRow(int y, uint16_t *out, float (*rgb)[3]) {
     textOnRow(FontSmall, 16, 21, s.sunText, y, rgb);
     int mx = SCREEN_W - 16 - textWidth(FontSmall, s.moonText);
     textOnRow(FontSmall, mx, 21, s.moonText, y, rgb);
-    for (int x = mx - 24; x < mx - 5; x++) {
+    if (s.moonText[0]) for (int x = mx - 24; x < mx - 5; x++) {
       float bright = 0, cover = moonDisc(x - (mx - 15.0f), y - 15.0f, 7.5f, bright);
       for (int k = 0; k < 3; k++) rgb[x][k] += (70 + (240 - 70) * bright - rgb[x][k]) * cover;
     }

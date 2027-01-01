@@ -1,6 +1,6 @@
 # Keys Clock
 
-A desk clock for the 4.0" ESP32-32E "Cheap Yellow Display" (E32R40T, ST7796, 480x320). It shows the time and local weather over a live underwater cam from the Florida Keys, or over a drawn sky with the real sun, moon and weather.
+A desk clock for the 4.0" ESP32-32E "Cheap Yellow Display" (E32R40T, ST7796, 480x320). It shows the time and local weather over live underwater cams from Florida, or over a drawn sky with the real sun, moon and weather.
 
 The ESP32 can't decode YouTube video, so a small always-on Linux computer (here, a Libre Computer Renegade) turns the stream into JPEGs. Without it, the clock shows the sky.
 
@@ -8,7 +8,7 @@ The ESP32 can't decode YouTube video, so a small always-on Linux computer (here,
 
 | Touch | Action |
 |---|---|
-| Tap | Switch between the cam and the sky |
+| Tap | Next view: each cam in turn, then the sky |
 | Hold about a second | Night mode |
 | Any touch in night mode | Back to normal |
 
@@ -24,13 +24,12 @@ The ESP32 can't decode YouTube video, so a small always-on Linux computer (here,
 Needs 64-bit Debian or Ubuntu with Python 3.10 or newer.
 
 ```
-bash setup-renegade.sh          # Viva The Keys fish cam
-bash setup-renegade.sh coral    # Coral City Camera, Miami
-bash setup-renegade.sh URL      # any other YouTube live link
+bash setup-renegade.sh
 ```
 
 It starts at boot and prints the `FRAME_URL` for `config.h`. Reserve that IP address in your router.
 
+- Add or change cams: edit `cams.txt`, push it, then run the update below
 - Update to the latest version: `bash update-renegade.sh`
 - Check it: `systemctl status keys-stream`
 - Watch the log: `sudo journalctl -u keys-stream -f`
