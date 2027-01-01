@@ -71,7 +71,7 @@ static void renderOverlay(const char *hhmm, const char *ampm, const char *date,
     drawTextRight(FontMid, R, 40, buf);
     snprintf(buf, sizeof buf, "%s  %s", place, w.desc);
     drawTextRight(FontSmall, R, 64, buf);
-    snprintf(buf, sizeof buf, "H %d%c  L %d%c  Wind %d", w.high, DEGREE, w.low, DEGREE, w.wind);
+    snprintf(buf, sizeof buf, "H %d%c  L %d%c  Wind %d mph", w.high, DEGREE, w.low, DEGREE, w.wind);
     drawTextRight(FontSmall, R, 86, buf, 13);
   } else {
     drawTextRight(FontSmall, R, 86, problem, 11);
