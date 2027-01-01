@@ -29,6 +29,7 @@
 #define NIGHT_AUTO   0                    // 1 = comes on by itself at NIGHT_START
 
 // ───────────── Screen fixes ─────────────
+#define WARMTH       15                   // 0-50: raise it if the screen looks too blue
 #define LCD_ROTATION 1                    // 3 = upside down
 #define LCD_INVERT   false                // true if the picture looks like a negative
 #define LCD_RGB      false                // true if red and blue are swapped

@@ -48,7 +48,9 @@ def find_stream(a):
 
 
 def ffmpeg_command(src, a):
-    vf = f"fps={a.fps},scale={W}:{H}:force_original_aspect_ratio=increase,crop={W}:{H}"
+    # YouTube and JPEG store colour differently (BT.709 and BT.601), so convert or hues shift
+    vf = (f"fps={a.fps},scale={W}:{H}:force_original_aspect_ratio=increase"
+          f":out_color_matrix=bt601:out_range=pc,crop={W}:{H}")
     if a.test:
         inp = ["-re", "-f", "lavfi", "-i", "testsrc2=size=854x480:rate=30"]
     else:

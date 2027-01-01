@@ -30,6 +30,9 @@
 #ifndef NIGHT_AUTO
 #define NIGHT_AUTO 0                       // 1 = night mode turns itself on at NIGHT_START
 #endif
+#ifndef WARMTH
+#define WARMTH 15                          // 0-50, takes blue out of a screen that looks too cold
+#endif
 #ifndef PIN_TOUCH_IRQ
 #define PIN_TOUCH_IRQ 36                   // low while the screen is pressed
 #endif
@@ -91,6 +94,8 @@ QueueHandle_t emptyFrames, readyFrames, weatherBox, touchEvents;
 volatile bool wantVideo = false;           // the network task rests when the cam isn't on screen
 volatile int weatherError = 0;             // shown on screen if the weather can't load
 Weather weather = {};                      // core 1's copy
+volatile uint32_t lastReply = 0;           // last time anything answered over the network
+volatile uint32_t netBeat = 0;             // last sign of life from the network task
 
 // ───────────── Core 0: network ─────────────
 bool fetchFrame(HTTPClient &http, WiFiClient &client, Frame &f) {
@@ -100,6 +105,7 @@ bool fetchFrame(HTTPClient &http, WiFiClient &client, Frame &f) {
   http.setTimeout(5000);
   if (!http.begin(client, FRAME_URL)) return false;
   int code = http.GET();
+  if (code > 0) lastReply = millis();
   int len = http.getSize();
   if (code == 200 && len > 0 && len <= FRAME_MAX) {
     int got = 0;
@@ -158,6 +164,7 @@ bool fetchWeather(Weather &w, bool secure) {
     }
   }
   http.end();
+  if (code > 0) lastReply = millis();
   weatherError = ok ? 0 : code;
   Serial.printf("weather over %s: http %d, %s, free heap %u, largest block %u\n", secure ? "https" : "http", code,
                 ok ? "ok" : "failed", (unsigned)ESP.getFreeHeap(), (unsigned)ESP.getMaxAllocHeap());
@@ -166,9 +173,31 @@ bool fetchWeather(Weather &w, bool secure) {
 
 void networkTask(void *) {
   WiFiClient client;
-  HTTPClient http;
-  uint32_t weatherAt = millis();
+  HTTPClient *http = new HTTPClient();
+  uint32_t weatherAt = millis(), rejoinAt = millis(), probeAt = millis(), videoAt = millis();
   for (;;) {
+    netBeat = millis();
+
+    // Quiet for a while: see whether the weather service still answers
+    uint32_t quiet = wantVideo ? 120000 : 300000;
+    bool rejoin = false;
+    if (millis() - lastReply > quiet && millis() - probeAt > quiet) {
+      Weather w = {};
+      rejoin = WiFi.status() != WL_CONNECTED || !fetchWeather(w, false);
+      if (w.valid) xQueueOverwrite(weatherBox, &w);
+      probeAt = millis();
+    }
+    // Only the video is stuck. Rejoin now and then in case it's us and not the relay
+    if (!wantVideo) videoAt = millis();
+    if (millis() - videoAt > 300000 && millis() - rejoinAt > 600000) rejoin = true;
+    if (rejoin) {
+      rejoinAt = millis();
+      Serial.println("network: no replies, rejoining Wi-Fi");
+      client.stop();
+      WiFi.disconnect();
+      vTaskDelay(pdMS_TO_TICKS(500));
+      WiFi.begin(WIFI_SSID, WIFI_PASS);
+    }
     if (WiFi.status() != WL_CONNECTED) { vTaskDelay(pdMS_TO_TICKS(250)); continue; }
 
     if ((int32_t)(millis() - weatherAt) >= 0) {
@@ -186,10 +215,13 @@ void networkTask(void *) {
     }
     Frame f;
     if (xQueueReceive(emptyFrames, &f, pdMS_TO_TICKS(500)) != pdTRUE) continue;
-    if (fetchFrame(http, client, f)) {
+    if (fetchFrame(*http, client, f)) {
+      videoAt = millis();
       xQueueSend(readyFrames, &f, portMAX_DELAY);
     } else {
       xQueueSend(emptyFrames, &f, portMAX_DELAY);
+      delete http;                         // start clean in case the connection is confused
+      http = new HTTPClient();
       vTaskDelay(pdMS_TO_TICKS(1000));
     }
   }
@@ -204,13 +236,47 @@ void touchTask(void *) {
   }
 }
 
+// Last resort: restart if the network task has hung, or nothing has answered for 10 minutes.
+// The time and the chosen mode both survive this.
+void checkNetwork() {
+  uint32_t now = millis();
+  bool hung = now - netBeat > 180000 && (int32_t)(now - netBeat) > 0;
+  bool silent = now - lastReply > 600000 && (int32_t)(now - lastReply) > 0;
+  if (hung || silent) {
+    Serial.printf("restarting: %s\n", hung ? "network task stuck" : "no replies for 10 minutes");
+    delay(100);
+    ESP.restart();
+  }
+}
+
 // ───────────── Core 1: drawing ─────────────
+// Colour correction for the panel, one table per colour
+uint16_t redMap[32], greenMap[64], blueMap[32];
+
+void buildColors() {
+  for (int i = 0; i < 64; i++) {
+    greenMap[i] = (i * (1000 - WARMTH * 3) + 500) / 1000 << 5;
+    if (i < 32) {
+      redMap[i] = i << 11;
+      blueMap[i] = (i * (100 - WARMTH) + 50) / 100;
+    }
+  }
+}
+
+void correctColors(uint16_t *px, int n) {
+  while (n--) {
+    uint16_t v = swap16(*px);
+    *px++ = swap16(redMap[v >> 11] | greenMap[(v >> 5) & 63] | blueMap[v & 31]);
+  }
+}
+
 Preferences prefs;
 bool showCam = true, nightMode = false;    // remembered through power cuts
 int clockMinute = -1;                      // minutes since midnight, -1 until the clock is set
 char timeText[8] = "--:--", dateText[24] = "Setting clock";
 
 int drawBlock(JPEGDRAW *d) {
+  correctColors(d->pPixels, d->iWidth * d->iHeight);
   blendOverlay(d->pPixels, d->x, d->y, d->iWidth, d->iHeight);
   lcd.pushImageDMA(d->x, d->y, d->iWidth, d->iHeight, (lgfx::swap565_t *)d->pPixels);
   return 1;
@@ -248,6 +314,7 @@ void drawStill(const char *note) {
     } else {
       if (sky) sceneRow(y, line, rgb);
       else for (int x = 0; x < SCREEN_W; x++) line[x] = fallbackColor(y);
+      correctColors(line, SCREEN_W);
       blendOverlay(line, 0, y, SCREEN_W, 1);
     }
     lcd.pushImage(0, y, SCREEN_W, 1, (lgfx::swap565_t *)line);
@@ -372,6 +439,9 @@ void setup() {
   showCam = prefs.getBool("cam", true);
   nightMode = prefs.getBool("night", false);
   applyMode();
+  buildColors();
+  setenv("TZ", TIMEZONE, 1);               // after a restart the clock is already set
+  tzset();
   updateOverlay();
   drawStill(nullptr);
 
@@ -386,6 +456,7 @@ void setup() {
 }
 
 void loop() {
+  checkNetwork();
   static uint32_t lastVideo = 0, statsAt = 0;
   static int frames = 0;
   static bool live = false, connecting = true;
