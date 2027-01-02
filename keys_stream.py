@@ -114,8 +114,9 @@ def find_stream(cam, mine):
 
 def ffmpeg_command(src, a, big=False):
     # YouTube and JPEG store colour differently (BT.709 and BT.601), so convert or hues shift
-    vf = (f"fps={a.fps},scale={W}:{H}:force_original_aspect_ratio=increase"
-          f":out_color_matrix=bt601:out_range=pc,crop={W}:{H}")
+    # (colormatrix on the small picture is far cheaper than asking scale to do it)
+    vf = (f"fps={a.fps},scale={W}:{H}:force_original_aspect_ratio=increase,crop={W}:{H}"
+          ",colormatrix=bt709:bt601")
     if a.test:
         inp = ["-re", "-f", "lavfi", "-i", "testsrc2=size=854x480:rate=30"]
     else:
