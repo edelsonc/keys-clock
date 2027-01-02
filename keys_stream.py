@@ -74,14 +74,16 @@ def launch(command, mine, **options):
 
 
 def resolve(url, mine):
-    """YouTube page -> direct video address."""
+    """YouTube page -> (direct video address, is it bigger than we need?)"""
     if not re.search(r"youtube\.com|youtu\.be", url):
-        return url
-    address, when = links.get(url, ("", 0))
-    if address and time.time() - when < LINK_LIFE:
-        return address
-    p = launch([sys.executable, "-m", "yt_dlp", "--no-playlist", "-g",
-                "-f", "b[height<=480]/bv*[height<=480]/b", url], mine, stderr=subprocess.PIPE, text=True)
+        return url, False
+    address, when, big = links.get(url, ("", 0, False))
+    if address and time.monotonic() - when < LINK_LIFE:
+        return address, big
+    p = launch([sys.executable, "-m", "yt_dlp", "--no-playlist",
+                # closest to 480p: the biggest up to that, or else the smallest above it
+                "-f", "bv*", "-S", "res:480,fps:30,vcodec:h264",
+                "--print", "%(height)s@%(fps)s %(vcodec)s", "--print", "urls", url], mine, stderr=subprocess.PIPE, text=True)
     try:
         out, err = p.communicate(timeout=120)
     except subprocess.TimeoutExpired:
@@ -92,8 +94,12 @@ def resolve(url, mine):
         raise Switched
     if not out.split():
         raise RuntimeError("yt-dlp failed: " + (err.strip().splitlines() or ["no output"])[-1])
-    links[url] = (out.split()[0], time.time())
-    return links[url][0]
+    picked, address = out.splitlines()[0], out.split()[-1]
+    print("Stream size:", picked)
+    size = re.match(r"(\d+)@(\d+)", picked)
+    big = not size or int(size[1]) * int(size[2]) > 480 * 30
+    links[url] = (address, time.monotonic(), big)
+    return address, big
 
 
 def find_stream(cam, mine):
@@ -106,7 +112,7 @@ def find_stream(cam, mine):
             print(e, "- trying the backup link")
 
 
-def ffmpeg_command(src, a):
+def ffmpeg_command(src, a, big=False):
     # YouTube and JPEG store colour differently (BT.709 and BT.601), so convert or hues shift
     vf = (f"fps={a.fps},scale={W}:{H}:force_original_aspect_ratio=increase"
           f":out_color_matrix=bt601:out_range=pc,crop={W}:{H}")
@@ -116,18 +122,20 @@ def ffmpeg_command(src, a):
         # Read as fast as the stream allows; play_evenly() does the timing.
         # Starting a few chunks back fills the buffer straight away.
         inp = (["-live_start_index", "-6"] if ".m3u8" in src else []) + ["-i", src]
+        if big:      # skip detail that disappears when shrunk to 480 wide, to spare the processor
+            inp = ["-skip_loop_filter", "all", "-skip_frame", "noref"] + inp
     return ["ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin", *inp, "-an", "-vf", vf,
             "-c:v", "mjpeg", "-pix_fmt", "yuvj420p", "-q:v", str(a.quality), "-f", "mjpeg", "-"]
 
 
 def capture_once(a, cam, mine):
-    src = None if a.test else find_stream(cam, mine)
-    proc = launch(ffmpeg_command(src, a), mine)
-    alive = [time.time()]
+    src, big = (None, False) if a.test else find_stream(cam, mine)
+    proc = launch(ffmpeg_command(src, a, big), mine)
+    alive = [time.monotonic()]
 
     def watchdog():
         while proc.poll() is None:
-            if time.time() - alive[0] > STALL_SECONDS:
+            if time.monotonic() - alive[0] > STALL_SECONDS:
                 print("Stream stalled")
                 proc.kill()
                 return
@@ -143,13 +151,13 @@ def capture_once(a, cam, mine):
                 jpg, buf = buf[start:end + 2], buf[end + 2:]
                 if start < 0 or start > end:
                     continue
-                alive[0] = time.time()
+                alive[0] = time.monotonic()
                 if len(jpg) > MAX_JPEG:
                     print(f"Skipped a {len(jpg) // 1024} KB frame; raise --quality to shrink frames")
                     continue
                 while len(waiting) > 3 * BUFFER_SECONDS * a.fps and switches == mine:   # full: make ffmpeg wait
                     time.sleep(0.05)
-                    alive[0] = time.time()
+                    alive[0] = time.monotonic()
                 with cond:
                     if switches != mine:
                         raise Switched
@@ -166,11 +174,11 @@ def play_evenly(a):
     """Shows buffered frames at a steady rate, nudging the speed to keep the buffer level."""
     global latest, seq, latest_at
     while True:
-        filling = time.time()                     # let it part-fill before (re)starting
+        filling = time.monotonic()                     # let it part-fill before (re)starting
         while len(waiting) < BUFFER_SECONDS * a.fps * 0.6:
             if not waiting:
-                filling = time.time()
-            elif time.time() - filling > BUFFER_SECONDS:
+                filling = time.monotonic()
+            elif time.monotonic() - filling > BUFFER_SECONDS:
                 break
             time.sleep(0.05)
         due = time.monotonic()
@@ -178,7 +186,7 @@ def play_evenly(a):
             with cond:
                 if not waiting:
                     break
-                latest, seq, latest_at = waiting.popleft(), seq + 1, time.time()
+                latest, seq, latest_at = waiting.popleft(), seq + 1, time.monotonic()
                 cond.notify_all()
             level = len(waiting) / (BUFFER_SECONDS * a.fps)          # 1.0 = on target
             due += 1 / (a.fps * min(1.08, max(0.92, 1 + (level - 1) * 0.1)))
@@ -192,7 +200,7 @@ def capture_forever(a):
     while True:
         with cond:
             mine, cam = switches, cams[current]
-        began = time.time()
+        began = time.monotonic()
         try:
             capture_once(a, cam, mine)
             print("Stream ended")
@@ -203,10 +211,10 @@ def capture_forever(a):
         if switches != mine:
             wait = 2
             continue
-        if time.time() - began < 60:
+        if time.monotonic() - began < 60:
             for url in cam[1]:                    # the saved link may have gone stale
                 links.pop(url, None)
-        wait = 2 if time.time() - began > 60 else min(wait * 2, 120)
+        wait = 2 if time.monotonic() - began > 60 else min(wait * 2, 120)
         print(f"Reconnecting in {wait}s")
         with cond:
             cond.wait_for(lambda: switches != mine, timeout=wait)
@@ -237,7 +245,7 @@ class Handler(BaseHTTPRequestHandler):
         # is ready, so a slow display drops frames instead of falling behind.
         with cond:
             cond.wait_for(lambda: latest and seq != getattr(self, "sent", 0), timeout=3)
-            jpg, n, age = latest, seq, time.time() - latest_at
+            jpg, n, age = latest, seq, time.monotonic() - latest_at
         if not jpg or age > 10:
             return self.reply(503, "text/plain", b"no video")
         self.sent = n
